@@ -6,7 +6,8 @@
     "pi-package"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test keys.test.ts"
   },
   "license": "MIT",
   "author": "Tanishq Kancharla",

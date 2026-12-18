@@ -5,7 +5,8 @@
     "moduleResolution": "Bundler",
     "strict": true,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    "allowImportingTsExtensions": true
   },
-  "include": ["prompt-shelf.ts"]
+  "include": ["prompt-shelf.ts", "keys.ts", "keys.test.ts"]
 }

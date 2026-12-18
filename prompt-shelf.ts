@@ -5,7 +5,7 @@
  * The shelf is always visible as a widget above the editor input.
  * Use the overlay to restore or delete shelved prompts.
  *
- * Shortcuts:
+ * Default shortcuts (configurable, see README):
  *   Alt+S       — Shelve current editor text
  *   Alt+1..9    — Restore shelved prompt by number
  *   Alt+X       — Clear all shelved prompts
@@ -18,8 +18,8 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
-  Key,
   matchesKey,
   visibleWidth,
   truncateToWidth,
@@ -28,6 +28,56 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import {
+  RESTORE_ACTIONS,
+  resolveKeys,
+  restoreHint,
+  type ShelfAction,
+  type ShelfKeys,
+} from "./keys";
+
+function parseJson(label: string, text: string | undefined, warnings: string[]): unknown {
+  if (text === undefined) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    warnings.push(`${label} is not valid JSON: ${(error as Error).message}`);
+    return undefined;
+  }
+}
+
+/** Keys from <agent-dir>/pi-prompt-shelf.json, overridden per action by $PI_PROMPT_SHELF_KEYS. */
+function loadKeys(): { keys: ShelfKeys; warnings: string[] } {
+  const configPath = join(getAgentDir(), "pi-prompt-shelf.json");
+  const warnings: string[] = [];
+  let configText: string | undefined;
+  try {
+    configText = readFileSync(configPath, "utf-8");
+  } catch {
+    // No config file: use the defaults.
+  }
+  const config = parseJson(configPath, configText, warnings);
+  let fileKeys: unknown;
+  if (config !== undefined) {
+    if (config && typeof config === "object" && !Array.isArray(config)) {
+      for (const field of Object.keys(config)) {
+        if (field !== "keys") warnings.push(`${configPath}: unknown setting "${field}"`);
+      }
+      fileKeys = (config as { keys?: unknown }).keys;
+    } else {
+      warnings.push(`${configPath} must contain a JSON object`);
+    }
+  }
+  const envKeys = parseJson("PI_PROMPT_SHELF_KEYS", process.env.PI_PROMPT_SHELF_KEYS, warnings);
+  const resolved = resolveKeys(fileKeys, envKeys);
+  return { keys: resolved.keys, warnings: [...warnings, ...resolved.warnings] };
+}
+
+const KEY_LABELS: Record<string, string> = { escape: "esc", up: "↑", down: "↓" };
+
+function keyLabel(id: string | undefined): string | undefined {
+  return id === undefined ? undefined : (KEY_LABELS[id] ?? id);
+}
 
 interface ShelfItem {
   id: string;
@@ -90,6 +140,14 @@ function saveShelf(
 }
 
 export default function (pi: ExtensionAPI) {
+  const { keys, warnings: keyWarnings } = loadKeys();
+  const pressed = (data: string, action: ShelfAction) =>
+    keys[action].some((id) => matchesKey(data, id));
+  const shelveKey = keyLabel(keys.shelve[0]);
+  const emptyShelfMessage = shelveKey
+    ? `Shelf is empty — use ${shelveKey} to shelve`
+    : "Shelf is empty";
+
   let shelf: ShelfItem[] = [];
   let nextId = 1;
   let currentCtx: ExtensionContext | undefined;
@@ -175,11 +233,13 @@ export default function (pi: ExtensionAPI) {
           }
 
           // Bottom border with keyboard shortcuts (keys darker than actions)
-          const hints = [
-            [" alt+s ", "shelve"],
-            [" alt+1-9 ", "restore"],
-            [" alt+x ", "clear"],
-          ];
+          const hints = (
+            [
+              [keyLabel(keys.shelve[0]), "shelve"],
+              [restoreHint(keys), "restore"],
+              [keyLabel(keys.clear[0]), "clear"],
+            ] as const
+          ).flatMap(([key, action]) => (key ? [[` ${key} `, action]] : []));
           const sep = " · ";
           let hintsStr = "";
           let hintsWidth = 0;
@@ -233,7 +293,7 @@ export default function (pi: ExtensionAPI) {
 
   async function openShelfPicker(ctx: ExtensionContext) {
     if (shelf.length === 0) {
-      ctx.ui.notify("Shelf is empty — use alt+s to shelve", "info");
+      ctx.ui.notify(emptyShelfMessage, "info");
       return;
     }
 
@@ -321,11 +381,13 @@ export default function (pi: ExtensionAPI) {
           }
 
           // Bottom border with help (keys darker than actions)
+          const up = keyLabel(keys.pickerUp[0]);
+          const down = keyLabel(keys.pickerDown[0]);
           const hints = [
-            [" ↑↓ ", "navigate"],
-            [" enter ", "restore"],
-            [" d ", "delete"],
-            [" esc ", "close"],
+            [up === "↑" && down === "↓" ? " ↑↓ " : ` ${up}/${down} `, "navigate"],
+            [` ${keyLabel(keys.pickerRestore[0])} `, "restore"],
+            [` ${keyLabel(keys.pickerDelete[0])} `, "delete"],
+            [` ${keyLabel(keys.pickerClose[0])} `, "close"],
           ];
           const sep = " · ";
           let hintsStr = "";
@@ -356,20 +418,20 @@ export default function (pi: ExtensionAPI) {
           render,
           invalidate() {},
           handleInput(data: string) {
-            if (matchesKey(data, Key.escape)) {
+            if (pressed(data, "pickerClose")) {
               done(null);
-            } else if (matchesKey(data, Key.up) && selected > 0) {
+            } else if (pressed(data, "pickerUp") && selected > 0) {
               selected--;
               tui.requestRender();
             } else if (
-              matchesKey(data, Key.down) &&
+              pressed(data, "pickerDown") &&
               selected < shelf.length - 1
             ) {
               selected++;
               tui.requestRender();
-            } else if (matchesKey(data, Key.enter)) {
+            } else if (pressed(data, "pickerRestore")) {
               done({ action: "restore", item: shelf[selected]! });
-            } else if (data === "d" || matchesKey(data, Key.delete)) {
+            } else if (pressed(data, "pickerDelete")) {
               done({ action: "delete", item: shelf[selected]! });
             }
           },
@@ -388,7 +450,7 @@ export default function (pi: ExtensionAPI) {
       if (shelf.length > 0) {
         await openShelfPicker(ctx);
       } else {
-        ctx.ui.notify("Shelf is empty — use alt+s to shelve", "info");
+        ctx.ui.notify(emptyShelfMessage, "info");
       }
     }
   }
@@ -402,10 +464,21 @@ export default function (pi: ExtensionAPI) {
     shelf = loaded.items;
     nextId = loaded.nextId;
     updateWidget();
+    if (keyWarnings.length > 0) {
+      // One notification, since a later one replaces an earlier one.
+      ctx.ui.notify(`pi-prompt-shelf key config:\n${keyWarnings.join("\n")}`, "warning");
+    }
   });
 
+  function registerShortcuts(
+    action: ShelfAction,
+    options: Parameters<ExtensionAPI["registerShortcut"]>[1],
+  ) {
+    for (const id of keys[action]) pi.registerShortcut(id, options);
+  }
+
   // Shortcuts
-  pi.registerShortcut(Key.alt("s"), {
+  registerShortcuts("shelve", {
     description: "Shelve current editor text",
     handler: async (ctx) => {
       const text = ctx.ui.getEditorText();
@@ -417,7 +490,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.registerShortcut(Key.alt("x"), {
+  registerShortcuts("clear", {
     description: "Clear all shelved prompts",
     handler: async (ctx) => {
       if (shelf.length === 0) {
@@ -433,11 +506,10 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // Alt+1..9 to restore by number
-  const restoreKeys = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
-  for (const [index, key] of restoreKeys.entries()) {
+  // Restore by number
+  for (const [index, action] of RESTORE_ACTIONS.entries()) {
     const n = index + 1;
-    pi.registerShortcut(Key.alt(key), {
+    registerShortcuts(action, {
       description: `Restore shelved prompt #${n}`,
       handler: async (ctx) => {
         if (n > shelf.length) {
